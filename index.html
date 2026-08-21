@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Notice document to HTML</title>
+    <link rel="stylesheet" href="css/styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="app-header__bar">
+        <h1 class="app-header__product-name">Notice document to HTML</h1>
+      </div>
+    </header>
+
+    <main>
+      <p class="lead">Select a notice document to begin.</p>
+
+      <section id="upload-view" class="view">
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <p class="dropzone-title">Drop a .docx file here</p>
+          <p class="dropzone-sub">or</p>
+          <button id="choose-file-btn" type="button" class="btn btn-primary">Choose file</button>
+          <input id="file-input" type="file" accept=".docx" hidden />
+        </div>
+        <p id="upload-error" class="error-banner" hidden>
+          <span class="visually-hidden">Error: </span><span id="upload-error-text"></span>
+        </p>
+      </section>
+
+      <section id="result-view" class="view" hidden>
+        <div class="view-controls">
+          <div id="view-toggle" class="view-toggle" role="tablist">
+            <button type="button" data-view-mode="sections" class="toggle-btn is-active" role="tab" aria-selected="true">By section in HTML</button>
+            <button type="button" data-view-mode="full" class="toggle-btn" role="tab" aria-selected="false">Full document in HTML</button>
+          </div>
+        </div>
+
+        <div id="sections-view" class="sections-view"></div>
+
+        <div id="full-view" class="full-view" hidden>
+          <div class="pane-header">
+            <h2>Full document HTML</h2>
+            <button id="copy-full-btn" type="button" class="btn btn-primary">Copy HTML</button>
+          </div>
+          <pre id="full-html-output" class="html-output"></pre>
+        </div>
+
+        <button id="start-over-btn" type="button" class="btn btn-secondary">Start over</button>
+      </section>
+    </main>
+
+    <template id="section-card-template">
+      <div class="section-card">
+        <div class="pane-header">
+          <h2 class="section-title">
+            <span class="section-tag"></span>
+            <span class="section-label"></span>
+          </h2>
+          <button type="button" class="btn btn-primary copy-section-btn">Copy HTML</button>
+        </div>
+        <pre class="html-output section-html-output"></pre>
+      </div>
+    </template>
+
+    <script type="module" src="js/app.js"></script>
+  </body>
+</html>
