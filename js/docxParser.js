@@ -8,8 +8,12 @@
 import JSZip from "https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm";
 
 const WORDML_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PACKAGE_RELATIONSHIPS_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
 const NUMBER_MARKER = /^\d+[.)]$/;
 const BULLET_CHARS = new Set(["•", "●", "○", "‣", "-", "*"]);
+const PLAIN_TEXT_URL = /\b(?:https?:\/\/|www\.)[^\s<>"')\]]+/gi;
+const TRAILING_URL_PUNCTUATION = /[.,;:!?)\]]+$/;
 
 // The blue used for section-header text in these documents (confirmed
 // against a real sample), used only to decide where one notice
@@ -57,7 +61,32 @@ export async function convertDocxToHtml(file) {
     throw new DocxConversionError("This document doesn't have a readable body to convert.");
   }
 
-  return renderBody(body);
+  const hyperlinkTargets = await loadHyperlinkTargets(zip);
+  return renderBody(body, hyperlinkTargets);
+}
+
+// Maps a <w:hyperlink r:id="..."> relationship ID to its actual URL, read
+// from word/_rels/document.xml.rels. Only external targets (real URLs,
+// including mailto:) are kept - an internal same-document bookmark link
+// has no equivalent destination in a standalone HTML fragment, so it's
+// left as plain text rather than emitting a link that goes nowhere.
+async function loadHyperlinkTargets(zip) {
+  const relsEntry = zip.file("word/_rels/document.xml.rels");
+  if (!relsEntry) return new Map();
+
+  const relsXml = await relsEntry.async("string");
+  const relsDoc = new DOMParser().parseFromString(relsXml, "application/xml");
+  if (relsDoc.querySelector("parsererror")) return new Map();
+
+  const targets = new Map();
+  const relationships = relsDoc.getElementsByTagNameNS(PACKAGE_RELATIONSHIPS_NS, "Relationship");
+  for (const rel of Array.from(relationships)) {
+    const id = rel.getAttribute("Id");
+    const target = rel.getAttribute("Target");
+    const targetMode = rel.getAttribute("TargetMode");
+    if (id && target && targetMode === "External") targets.set(id, target);
+  }
+  return targets;
 }
 
 function validateFile(file) {
@@ -122,16 +151,21 @@ function isHeaderColor(hex) {
 }
 
 // Runs can be wrapped in <w:hyperlink>, <w:ins> (tracked insertion) or
-// <w:smartTag>; flatten those through. <w:del> (tracked deletion) is
+// <w:smartTag>; flatten those through, carrying the enclosing hyperlink's
+// resolved URL (if any) down onto each run. <w:del> (tracked deletion) is
 // skipped so removed-by-revision text doesn't reappear.
-function collectRunsInOrder(node) {
+function collectRunsInOrder(node, hyperlinkTargets, href = null) {
   const runs = [];
   for (const child of childrenNS(node)) {
     const ln = child.localName;
     if (ln === "r") {
-      runs.push(child);
-    } else if (ln === "hyperlink" || ln === "smartTag" || ln === "ins") {
-      runs.push(...collectRunsInOrder(child));
+      runs.push({ run: child, href });
+    } else if (ln === "hyperlink") {
+      const relId = child.getAttributeNS(RELATIONSHIPS_NS, "id") ?? child.getAttribute("r:id");
+      const resolvedHref = relId ? hyperlinkTargets.get(relId) ?? null : null;
+      runs.push(...collectRunsInOrder(child, hyperlinkTargets, resolvedHref));
+    } else if (ln === "smartTag" || ln === "ins") {
+      runs.push(...collectRunsInOrder(child, hyperlinkTargets, href));
     }
   }
   return runs;
@@ -139,15 +173,15 @@ function collectRunsInOrder(node) {
 
 // ---- Paragraph -> token stream -----------------------------------------
 
-function extractTokens(p) {
+function extractTokens(p, hyperlinkTargets) {
   const tokens = [];
-  for (const r of collectRunsInOrder(p)) {
+  for (const { run: r, href } of collectRunsInOrder(p, hyperlinkTargets)) {
     const rPr = getChild(r, "rPr");
     const bold = hasBooleanFlag(rPr, "b");
     const italic = hasBooleanFlag(rPr, "i");
     const underline = hasUnderline(rPr);
     const color = getColor(rPr);
-    const fmt = { bold, italic, underline, color };
+    const fmt = { bold, italic, underline, color, href };
 
     for (const child of childrenNS(r)) {
       const ln = child.localName;
@@ -164,6 +198,53 @@ function extractTokens(p) {
     }
   }
   return tokens;
+}
+
+// For text that isn't already a real hyperlink, split out anything that
+// looks like a URL ("https://...", "www...") into its own token with a
+// derived href, so it gets linked too - this is what actually does
+// something on documents where a URL was typed/pasted as plain text
+// rather than inserted as a proper Word hyperlink (confirmed to be the
+// case in the sample this tool was built against). Trailing punctuation
+// (a sentence's closing "." etc.) is kept out of the link.
+function splitPlainTextUrls(tokens) {
+  const result = [];
+  for (const tok of tokens) {
+    if (tok.type !== "text" || tok.href) {
+      result.push(tok);
+      continue;
+    }
+
+    PLAIN_TEXT_URL.lastIndex = 0;
+    let cursor = 0;
+    let match;
+    let matchedAny = false;
+
+    while ((match = PLAIN_TEXT_URL.exec(tok.text))) {
+      matchedAny = true;
+      let url = match[0];
+      let end = match.index + url.length;
+
+      const trailing = url.match(TRAILING_URL_PUNCTUATION);
+      if (trailing) {
+        url = url.slice(0, url.length - trailing[0].length);
+        end -= trailing[0].length;
+      }
+      if (!url) continue;
+
+      if (match.index > cursor) result.push({ ...tok, text: tok.text.slice(cursor, match.index) });
+      const href = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      result.push({ ...tok, text: url, href });
+      cursor = end;
+    }
+
+    if (!matchedAny) {
+      result.push(tok);
+    } else if (cursor < tok.text.length) {
+      result.push({ ...tok, text: tok.text.slice(cursor) });
+    }
+  }
+  return result;
 }
 
 function detectListMarker(tokens) {
@@ -207,24 +288,24 @@ function isSectionStart(tokens) {
 
 // ---- Sentence case ------------------------------------------------------
 
-function applySentenceCase(text, state) {
+function applySentenceCase(text, state, { preserveCase = false } = {}) {
   return text.replace(/[A-Za-z]+|[.!?]/g, (match, offset, full) => {
     if (match.length === 1 && /[.!?]/.test(match)) {
       state.atSentenceStart = true;
       return match;
     }
+    const wasAtSentenceStart = state.atSentenceStart;
+    state.atSentenceStart = false;
+    // Link text (a URL, typically) isn't prose - casing it would leave the
+    // visible text out of sync with the actual href it points to.
+    if (preserveCase) return match;
+
     const isAllCaps = match.length >= 2 && match === match.toUpperCase();
     // A caps fragment glued to a "/" (e.g. the "FUL" in "26/01485/FUL") is
     // part of a quoting reference, not a shouted word - leave it alone.
     const isReferenceCode = full[offset - 1] === "/" || full[offset + match.length] === "/";
-    const out =
-      !isAllCaps || isReferenceCode
-        ? match
-        : state.atSentenceStart
-        ? match[0] + match.slice(1).toLowerCase()
-        : match.toLowerCase();
-    state.atSentenceStart = false;
-    return out;
+    if (!isAllCaps || isReferenceCode) return match;
+    return wasAtSentenceStart ? match[0] + match.slice(1).toLowerCase() : match.toLowerCase();
   });
 }
 
@@ -232,38 +313,45 @@ function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-// ---- Token stream -> inline HTML ----------------------------------------
-
-function formatKey(tok) {
-  return `${tok.bold ? 1 : 0}${tok.italic ? 1 : 0}${tok.underline ? 1 : 0}`;
+function escapeAttr(str) {
+  return escapeHtml(str).replace(/"/g, "&quot;");
 }
+
+// ---- Token stream -> inline HTML ----------------------------------------
 
 function wrapSpan(span) {
   let html = span.html;
   if (span.underline) html = `<u>${html}</u>`;
   if (span.italic) html = `<em>${html}</em>`;
   if (span.bold) html = `<strong>${html}</strong>`;
+  if (span.href) html = `<a href="${escapeAttr(span.href)}">${html}</a>`;
   return html;
 }
 
-function renderTokensToHtml(tokens) {
+// preserveBold controls whether this run of tokens is allowed to render
+// its bold formatting at all - only section headers and the signature
+// block (Name/Job title/Dated) are; bold elsewhere in the document (e.g. a
+// "PLEASE NOTE:-" lead-in, or a bold-styled link) is intentionally
+// dropped. Italic/underline/links are unaffected either way.
+function renderTokensToHtml(tokens, { preserveBold = true } = {}) {
   const spans = [];
   let current = null;
   const caseState = { atSentenceStart: true };
 
   const append = (fmt, html) => {
-    const key = formatKey(fmt);
+    const bold = preserveBold && fmt.bold;
+    const key = `${bold ? 1 : 0}${fmt.italic ? 1 : 0}${fmt.underline ? 1 : 0}|${fmt.href || ""}`;
     if (current && current.key === key) {
       current.html += html;
     } else {
       if (current) spans.push(current);
-      current = { key, bold: fmt.bold, italic: fmt.italic, underline: fmt.underline, html };
+      current = { key, bold, italic: fmt.italic, underline: fmt.underline, href: fmt.href, html };
     }
   };
 
   for (const tok of tokens) {
     if (tok.type === "text") {
-      const cased = applySentenceCase(tok.text, caseState);
+      const cased = applySentenceCase(tok.text, caseState, { preserveCase: !!tok.href });
       append(tok, escapeHtml(cased));
     } else if (tok.type === "tab") {
       append(tok, " ");
@@ -319,17 +407,62 @@ function renderParagraphGroup(group, levelOf) {
   for (const pp of group) {
     if (pp.listInfo) {
       const level = levelOf(pp.leftVal);
-      const inner = renderTokensToHtml(pp.listInfo.remainingTokens);
+      const inner = renderTokensToHtml(pp.listInfo.remainingTokens, { preserveBold: false });
       renderListItem(stack, pp.listInfo.type, level, inner, out);
+      continue;
+    }
+
+    closeAllLists(stack, out);
+    const signatureSegments = splitSignatureBlock(pp.tokens);
+    if (signatureSegments) {
+      for (const segment of signatureSegments) {
+        const inner = renderTokensToHtml(segment, { preserveBold: true });
+        if (inner.trim() !== "") out.push(`<p>${inner}</p>`);
+      }
     } else {
-      closeAllLists(stack, out);
-      const inner = renderTokensToHtml(pp.tokens);
+      const inner = renderTokensToHtml(pp.tokens, { preserveBold: pp.isSectionStart });
       if (inner.trim() !== "") out.push(`<p>${inner}</p>`);
     }
   }
   closeAllLists(stack, out);
 
   return out.join("");
+}
+
+// The closing "Name<br>Job title<tab>Dated ..." block is a single Word
+// paragraph in the source (confirmed against the sample: always one
+// <w:br/> then one or more <w:tab/> inside one <w:p>), but reads better as
+// three separate bold paragraphs. Recognized narrowly - the whole
+// paragraph must be bold, break into more than one segment at its
+// tabs/line-breaks, and the final segment must literally start with
+// "Dated" - so this can't fire on other tab/break usage elsewhere, like a
+// numbered clause listing several routes on their own lines, which should
+// stay one list item.
+function splitSignatureBlock(tokens) {
+  const textTokens = tokens.filter((t) => t.type === "text" && t.text.trim() !== "");
+  if (!textTokens.length || !textTokens.every((t) => t.bold)) return null;
+
+  const segments = [[]];
+  for (const tok of tokens) {
+    if (tok.type === "tab" || tok.type === "break") {
+      if (segments[segments.length - 1].length) segments.push([]);
+    } else {
+      segments[segments.length - 1].push(tok);
+    }
+  }
+  const nonEmptySegments = segments.filter((seg) =>
+    seg.some((t) => t.type === "text" && t.text.trim() !== "")
+  );
+  if (nonEmptySegments.length < 2) return null;
+
+  const lastSegmentText = nonEmptySegments[nonEmptySegments.length - 1]
+    .filter((t) => t.type === "text")
+    .map((t) => t.text)
+    .join("")
+    .trim();
+  if (!/^dated\b/i.test(lastSegmentText)) return null;
+
+  return nonEmptySegments;
 }
 
 // Label a section from its own leading header paragraph(s) (there are
@@ -351,7 +484,7 @@ function sectionLabel(group, index) {
   return headerLines.length ? headerLines.join(" — ") : `Section ${index + 1}`;
 }
 
-function renderBody(body) {
+function renderBody(body, hyperlinkTargets) {
   const paragraphs = childrenNS(body).filter((n) => n.localName === "p");
 
   const parsed = paragraphs.map((p) => {
@@ -362,7 +495,7 @@ function renderBody(body) {
       : null;
     const leftVal = leftValRaw !== null ? Number(leftValRaw) : null;
 
-    const tokens = extractTokens(p);
+    const tokens = splitPlainTextUrls(extractTokens(p, hyperlinkTargets));
     const listInfo = detectListMarker(tokens);
     return { leftVal, listInfo, tokens, isSectionStart: !listInfo && isSectionStart(tokens) };
   });

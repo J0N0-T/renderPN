@@ -1,11 +1,13 @@
 // Takes the compact HTML produced by docxParser.js and formats it for
 // display/copying: block tags (p, ul, ol, li) get their own indented lines,
-// while inline tags (strong, em, u, br) and text stay glued together on one
-// line so no whitespace is ever inserted into a run of text that wasn't
-// there originally. Comment/attribute stripping is defensive - the parser
-// never emits either - kept in case that ever changes.
+// while inline tags (strong, em, u, a, br) and text stay glued together on
+// one line so no whitespace is ever inserted into a run of text that
+// wasn't there originally. Comment/attribute stripping is defensive - the
+// parser never emits either, except an <a>'s href, which is the one
+// attribute deliberately kept.
 
-const INLINE_TAGS = new Set(["STRONG", "EM", "U", "B", "I", "BR"]);
+const INLINE_TAGS = new Set(["STRONG", "EM", "U", "B", "I", "BR", "A"]);
+const KEPT_ATTRIBUTES = { A: new Set(["href"]) };
 
 export function cleanAndFormatHtml(html) {
   const container = document.createElement("div");
@@ -31,7 +33,10 @@ function stripAttributes(root) {
   let node = walker.currentNode;
   while (node) {
     if (node !== root) {
-      Array.from(node.attributes || []).forEach((attr) => node.removeAttribute(attr.name));
+      const keep = KEPT_ATTRIBUTES[node.tagName];
+      Array.from(node.attributes || []).forEach((attr) => {
+        if (!keep || !keep.has(attr.name)) node.removeAttribute(attr.name);
+      });
     }
     node = walker.nextNode();
   }
@@ -41,6 +46,10 @@ function escapeText(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+function escapeAttr(str) {
+  return escapeText(str).replace(/"/g, "&quot;");
+}
+
 function serializeInline(el) {
   if (el.tagName === "BR") return "<br>";
   const tag = el.tagName.toLowerCase();
@@ -48,6 +57,9 @@ function serializeInline(el) {
   for (const child of Array.from(el.childNodes)) {
     if (child.nodeType === Node.TEXT_NODE) inner += escapeText(child.textContent);
     else if (child.nodeType === Node.ELEMENT_NODE) inner += serializeInline(child);
+  }
+  if (el.tagName === "A") {
+    return `<a href="${escapeAttr(el.getAttribute("href") || "")}">${inner}</a>`;
   }
   return `<${tag}>${inner}</${tag}>`;
 }

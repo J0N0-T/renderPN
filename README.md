@@ -29,12 +29,16 @@ dropped, but nothing is corrected after the fact either.
   A hyperlink that happens to be bold and a *different* blue inside an
   ordinary paragraph doesn't trigger a false split, because the whole
   paragraph has to match, not just some text inside it.
-- Independently of that, bold/italic/underline are preserved as inline
-  `<strong>`/`<em>`/`<u>` wherever they occur, in every paragraph, not just
-  headers — so a section's header text still becomes
-  `<p><strong>…</strong></p>` (every run in it is bold), but so does any
-  other fully-bold paragraph elsewhere (e.g. a bold-but-black signature
-  line), without that being mistaken for a new section.
+- Bold formatting (`<strong>`) only ever appears in two places in the
+  output: the section header itself, and the closing "Name / Job title /
+  Dated …" signature block (see below). Bold anywhere else in the source
+  document — a lead-in like "PLEASE NOTE:-", a bold-styled link, or
+  anything else — is intentionally dropped, since only those two are
+  actually meant to stand out; italic and underline aren't affected by
+  this, only bold. This is the one rule in this list that discards
+  formatting rather than preserving it, so if a document turns out to use
+  bold for some other meaningful purpose, it'll be flattened along with
+  everything else.
 - The closing "Name / Job title / Dated …" block is one Word paragraph in
   these documents (name and job title joined by a line break, job title
   and the date joined by a tab), but is split into three separate
@@ -54,6 +58,15 @@ dropped, but nothing is corrected after the fact either.
 - Any fully-uppercase word (2+ letters) is converted to sentence case:
   capitalized if it starts a sentence, lowercased otherwise. This is
   applied mechanically, word by word, with no exception list.
+- Links become real `<a href="…">` tags, two ways: a genuine Word
+  hyperlink is resolved to its actual target via the document's
+  relationship data, and separately, any plain text that merely *looks*
+  like a URL (`https://…`, `www…`) gets linked too — the latter matters
+  because Word documents often have a URL typed or pasted as styled plain
+  text rather than a real inserted hyperlink, which has no link
+  destination to resolve at all. Either way, the link's visible text is
+  left exactly as-is rather than run through sentence-casing, so it can't
+  drift out of sync with where it actually points.
 - No HTML comments are ever produced.
 - The conversion never deletes text — see known quirks below for the two
   places the rules above can still produce a result worth double-checking.
